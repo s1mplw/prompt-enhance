@@ -20,6 +20,8 @@ startup.log
 # 含密钥的配置（用 config.example.json 模板代替）
 config.json
 
-# 临时脚本
+# 临时脚本与探测产物
 _*.py
+_*.json
+_*.txt
 _deploy.ps1

@@ -280,7 +280,14 @@ enhance: 1420ms
 
 ## 发布到 GitHub
 
-`push_github.py` 把「建仓库 + 推 `main` + 打印地址」压成一条命令，只用标准库。
+两个脚本，按网络情况选一个。都只用标准库，令牌自动从 `--token` → `GH_TOKEN`/`GITHUB_TOKEN` → Git Credential Manager 里保存的 `github.com` 凭据（Windows 装了 Git for Windows 通常就已经有）里取。
+
+| 脚本 | 走什么 | 什么时候用 |
+|---|---|---|
+| `push_github.py` | 真正的 `git push`（github.com） | GitHub 直连正常时，最快，历史原样 |
+| `publish_via_api.py` | GitHub Git Data API（api.github.com） | `github.com` 被丢包、`git push` 连不上时；用 blob → tree → commit → ref 重建提交 |
+
+### push_github.py
 
 ```bash
 python push_github.py --check                 # 只验连通和鉴权，不动仓库
@@ -289,13 +296,30 @@ python push_github.py --name my-tool --private
 python push_github.py --proxy http://127.0.0.1:7890    # 直连不通时走代理
 ```
 
-令牌来源按优先级自动找：`--token` → `GH_TOKEN`/`GITHUB_TOKEN` → Git Credential Manager 里保存的 `github.com` 凭据（Windows 上装了 Git for Windows 通常已经有）。
-
-两个设计取舍：
-
 - **默认忽略环境变量里的 `HTTP(S)_PROXY`**。桌面端 IDE 常把 `HTTP_PROXY` 指向自己的内部服务代理，走它连 GitHub 会拿到 `000` 或 TLS 报错。要代理就显式写 `--proxy`。
-- **令牌不进 remote url、不落盘**。推送时用 `git -c http.extraheader` 临时带一次，推完 `origin` 是干净的 `https://github.com/<user>/<repo>.git`，同时 `-c credential.helper=` 关掉凭据助手，避免把令牌存进 Windows 凭据管理器。
+- **令牌不进 remote url、不落盘**。推送时用 `git -c http.extraheader` 临时带一次，推完 `origin` 是干净的 `https://github.com/<user>/<repo>.git`，同时 `-c credential.helper=` 关掉凭据助手。
 
-仓库已存在时只推送不改设置；`--no-push` 只建仓。
+### publish_via_api.py
+
+```bash
+python publish_via_api.py --check                     # 验通道 + 仓库状态
+python publish_via_api.py --squash                    # 只推 HEAD 一个根提交
+python publish_via_api.py --via direct                # 走真 api.github.com（有梯子时）
+python publish_via_api.py --via 3                     # 指定 3.ghapi.steam302.xyz
+python publish_via_api.py --via auto \
+    --author "you <123456+you@users.noreply.github.com>" \
+    --topics "prompt-engineering,tkinter,llm" --description "一句话简介"
+```
+
+`--via auto`（默认）先试 `api.github.com`，不通再依次试 `1..4.ghapi.steam302.xyz`——连中转地址、但把 `Host` 头写成 `api.github.com`、跳过证书校验。
+
+几个实测出来的要点：
+
+- 上传的是本地 **已提交** 的内容；工作区脏只警告、不阻断。
+- 远端 blob 与本地 `git ls-tree` 的 sha **逐字节一致**，含 GBK+CRLF 的 `enhance.cmd`（行尾/编码不会被改写）。
+- 重复跑幂等：同一段本地历史 + 同一个 `--author` → 同一组 commit sha，`main` 被 force 指回同一位置。
+- 但 **换掉 `--author` 就会改写全部 commit sha**，所以要固定同一句，别这次带下次不带。
+- 空仓库不能直接建 blob（`409 Git Repository is empty`），脚本会自动用 README 唤醒一次；那个提交是孤儿，不进历史。
+- `--author` 写成 `名字 <ID+login@users.noreply.github.com>` 能让提交归属到该账号（邮箱得是 GitHub 认的 noreply 形式）。
 
 想看正常启动的分阶段耗时，设 `PE_STARTUP_LOG=1` 启动，结果写到 `%APPDATA%\prompt-enhance\startup.log`。

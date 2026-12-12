@@ -232,6 +232,21 @@ def resolve_token(explicit: str | None) -> str:
 
 # ---------------------------------------------------------------- 发布
 
+def readme_desc() -> str:
+    readme = HERE / "README.md"
+    if not readme.exists():
+        return ""
+    for line in readme.read_text("utf-8", "replace").splitlines():
+        s = line.strip()
+        if s.startswith("# "):
+            continue          # 跳过标题（通常就是仓库名，拿来当描述没意义）
+        s = s.lstrip("#").strip()
+        if not s or s.startswith(("![", "[!", ">", "|", "---")):
+            continue
+        return s.replace("**", "")[:200]
+    return ""
+
+
 def ensure_repo(ch: Channel, token: str, login: str, name: str,
                 private: bool) -> tuple[str, bool]:
     """返回 (owner, 是否刚创建)。"""
@@ -242,17 +257,9 @@ def ensure_repo(ch: Channel, token: str, login: str, name: str,
     if status != 404:
         raise SystemExit(f"[x] 查询仓库失败 {status}：{body}")
 
-    readme = HERE / "README.md"
-    desc = ""
-    if readme.exists():
-        for line in readme.read_text("utf-8", "replace").splitlines():
-            s = line.strip().lstrip("#").strip()
-            if s and not s.startswith(("![", "[!", ">", "|", "---")):
-                desc = s[:200]
-                break
     status, body = ch.call("POST", "/user/repos", token, {
         "name": name,
-        "description": desc,
+        "description": readme_desc(),
         "private": bool(private),
         "has_issues": True,
         "has_wiki": False,
@@ -384,6 +391,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--author", help="改写提交身份，格式 \"名字 <邮箱>\"；"
                                     "用 ID+login@users.noreply.github.com 能关联到账号")
     ap.add_argument("--topics", default="", help="逗号分隔的仓库 topics")
+    ap.add_argument("--description", default="", help="仓库简介，默认取 README 第一段")
     args = ap.parse_args(argv)
 
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", args.name or HERE.name).strip("-._") or "repo"
@@ -415,6 +423,12 @@ def main(argv: list[str] | None = None) -> int:
         status, body = ch.call("PUT", f"/repos/{owner}/{name}/topics", token,
                                {"names": topics})
         say(f"[{'✓' if status in (200, 201) else '!'}] topics {status}：{topics}")
+
+    desc = args.description or readme_desc()
+    if desc:
+        status, body = ch.call("PATCH", f"/repos/{owner}/{name}", token,
+                               {"description": desc})
+        say(f"[{'✓' if status == 200 else '!'}] 描述 {status}：{desc}")
 
     say("")
     say(f"[✓] 完成：https://github.com/{owner}/{name}  （{nblob} 个 blob）")
