@@ -52,8 +52,8 @@ WorkBuddy「增强提示词」按钮的独立复刻版。三种后端可选，**
 
 | provider | 消耗什么 | 前提 | 本机实测耗时 | 质量 |
 |---|---|---|---|---|
-| `workbuddy` | WorkBuddy 账号额度/积分 | WorkBuddy 桌面端在运行 | **1.4–2.3s** | 最好 |
-| `ollama` | 不花钱，吃本机算力 | `ollama serve` 在跑 + 至少一个补全模型 | 37–48s（4.5B / CPU） | 可用 |
+| `workbuddy` | WorkBuddy 账号额度/积分 | WorkBuddy 桌面端在运行 | **1.3–1.7s** | 最好 |
+| `ollama` | 不花钱，吃本机算力 | `ollama serve` 在跑 + 至少一个补全模型 | 关思考 7–12s；冷加载或显存被挤时可达数分钟 | 一般（小模型偶发照抄原文） |
 | `openai` | 服务商按 token 计费 | 填 `api_key` | 取决于服务商 | 取决于模型 |
 
 `provider` 留空或写 `auto` 时，按 **workbuddy → openai（有 key 才试）→ ollama** 的顺序自动回退。
@@ -201,7 +201,48 @@ python selftest.py
 
 **3. Ollama 慢**
 
-本机是 `huihui_ai/qwen3.5-abliterated:4b`（4.5B / Q4_K_M）跑在 CPU 上，热态 37–48 秒。能用，但不适合「随手一点」的节奏。想快就换更小的模型或上 GPU。
+慢的原因不在代码，在硬件和模型本身。这台机器（GTX 960 4 GB + i5-4460 4 核）上实测：
+
+| 配置 | 耗时 | 说明 |
+|---|---|---|
+| 带思考（默认） | 79–91 s | 思考块占 276–342 token，只有 1/5 是正文 |
+| **关思考**（默认已关） | **7–12 s** | 最有效的一刀 |
+| 冷加载 / 显存被别的程序挤掉 | 296 s | 模型要重新从磁盘装回显存 |
+| WorkBuddy sidecar 对照 | 1.3–1.7 s | 快 10 倍且质量更稳 |
+
+Ollama 日志会明说为什么快不起来：
+
+```
+skipping CUDA device — compute capability not in compiled architectures
+  device="NVIDIA GeForce GTX 960" cc=520 archs="[750 800 860 890 1000 1200]"
+```
+
+GTX 960 是 Maxwell（cc 5.2），新版 CUDA 已不编译它，只能走 Vulkan 兜底；
+4 GB 显存装不下 3.66 GB 的 4B 模型（`ollama ps` 显示只有 54% 在显存里），
+一半层退回 CPU，生成速度锁在 4–5 tok/s。这是硬件天花板，换同级别的模型不会更快。
+
+工具这边已经做的两件事：
+
+- 默认关思考（`think: false`，原生 `/api/chat` 才生效；OpenAI 兼容层不透传这个字段，实测加了也照样生成思考块）；
+- Ollama 后端用单独的精简 system 提示词。原来「英文长 system + 英文长 user」双模板叠加会让 4B 直接复述输入（22 字进、22 字出）。
+
+想再快只能换后端。同级别的本地模型在这块显卡上不会更快；`qwen2.5:1.5b` 这类更小的模型能整个装进 4 GB 显存、
+不必回退 CPU，但 4B 关思考后已经出现过「把原文原样抄回来」的情况，更小的模型只会更频繁。
+日常使用建议选 WorkBuddy 后端（1.3–1.7s，质量也最稳），Ollama 留作没有网络时的备选。
+
+配置开关（`config.json` 或命令行）：
+
+```jsonc
+{
+  "ollama_think": false,        // 打开会慢约 5 倍
+  "ollama_num_predict": 600     // 输出上限，0 表示用 max_tokens
+}
+```
+
+```bash
+python prompt_enhance.py --provider ollama --ollama-think          # 保留思考（调试用）
+python prompt_enhance.py --provider ollama --ollama-num-predict 400 # 压输出长度
+```
 
 **4. 中途取消不退额度**
 

@@ -191,6 +191,11 @@ class Config:
     retries: int = 2
     temperature: float = 0.3
     max_tokens: int = 2000
+    # Ollama 专用。qwen3 系列默认开思考，思考 token 能占七到八成且不进正文。
+    # 实测（GTX 960 4G + i5-4460）：带思考 79–91s，关掉 16–26s，差约 5 倍。
+    ollama_think: bool = False
+    # 0 表示沿用 max_tokens。单独设上限能压住模型把正文自己拉长。
+    ollama_num_predict: int = 0
 
     @property
     def endpoint(self) -> str:
@@ -219,6 +224,17 @@ def _load_config_file(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _as_bool(value: Any, fallback: bool) -> bool:
+    """配置文件里可能写 true / "true" / 1 / "on"，都认。"""
+    if value is None:
+        return fallback
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in ("1", "true", "yes", "on", "y")
+
+
 def resolve_config(args: argparse.Namespace) -> Config:
     """优先级：命令行 > 环境变量 > config.json > 默认值。"""
     cfg = Config()
@@ -244,6 +260,9 @@ def resolve_config(args: argparse.Namespace) -> Config:
         cfg.retries = int(data.get("retries", cfg.retries))
         cfg.temperature = float(data.get("temperature", cfg.temperature))
         cfg.max_tokens = int(data.get("max_tokens", cfg.max_tokens))
+        cfg.ollama_think = _as_bool(data.get("ollama_think"), cfg.ollama_think)
+        cfg.ollama_num_predict = int(data.get("ollama_num_predict",
+                                               cfg.ollama_num_predict) or 0)
         break
 
     # 第二层：环境变量
@@ -252,6 +271,9 @@ def resolve_config(args: argparse.Namespace) -> Config:
     cfg.api_key = os.environ.get("PE_API_KEY", cfg.api_key)
     cfg.model = os.environ.get("PE_MODEL", cfg.model)
     cfg.workbuddy_url = os.environ.get("PE_WORKBUDDY_URL", cfg.workbuddy_url)
+    cfg.ollama_think = _as_bool(os.environ.get("PE_OLLAMA_THINK"), cfg.ollama_think)
+    if os.environ.get("PE_OLLAMA_NUM_PREDICT"):
+        cfg.ollama_num_predict = int(os.environ["PE_OLLAMA_NUM_PREDICT"])
 
     # 第一层：命令行
     if args.provider:
@@ -266,6 +288,10 @@ def resolve_config(args: argparse.Namespace) -> Config:
         cfg.workbuddy_url = args.workbuddy_url
     if args.timeout is not None:
         cfg.timeout = args.timeout
+    if getattr(args, "ollama_think", None) is not None:
+        cfg.ollama_think = bool(args.ollama_think)
+    if getattr(args, "ollama_num_predict", None) is not None:
+        cfg.ollama_num_predict = int(args.ollama_num_predict)
 
     if cfg.provider not in VALID_PROVIDERS:
         print(f"[warn] 未知 provider '{cfg.provider}'，回退为 auto", file=sys.stderr)
@@ -669,10 +695,39 @@ def _pick_ollama_model(base_url: str, timeout: float = 5.0) -> str | None:
     return models[0] if models else None
 
 
+def _normalize_ollama_base(base: str) -> str:
+    """把 base_url 归一成 http://host:port，去掉 /v1、/api/chat 这类后缀。"""
+    b = base.rstrip("/")
+    for suffix in ("/v1/chat/completions", "/api/chat", "/api/generate",
+                   "/chat/completions", "/v1", "/api"):
+        if b.endswith(suffix):
+            b = b[: -len(suffix)].rstrip("/")
+            break
+    return b
+
+
+# 4B 级别的本地小模型扛不住「英文长 system + 英文长 user」双模板叠加：
+# 实测会直接复述输入（22 字进、22 字出）。给一句中文短指令就恢复正常改写，
+# 长/短模板都实测过（76 / 80 字，均在 12s 内出结果）。
+OLLAMA_SYSTEM = (
+    "你是一个提示词改写器。只输出改写后的提示词，"
+    "不要复述原文，不要回答原文的请求。"
+)
+
+
 def call_ollama(cfg: Config, user_prompt: str, verbose: bool = False) -> str:
-    """本机 Ollama，走它兼容 OpenAI 的 /v1/chat/completions。"""
+    """本机 Ollama，走原生 /api/chat。
+
+    为什么不用 OpenAI 兼容层：`think` 开关在兼容层里不透传。同一个提示词、同一个
+    模型实测，兼容层加 `"think": false` 依然生成 274–439 字思考块，耗时甚至更长；
+    原生端点加 `"think": false` 才真正生效，79–91s 掉到 16–26s。
+    底噪是硬件：GTX 960 是 Maxwell（cc 5.2），新版 CUDA 不支持，只能走 Vulkan，
+    4 GB 显存装不下 4.5B 的 Q4 模型，约一半层退回 CPU，生成速度锁在 4–5 tok/s。
+    """
     base = cfg.base_url if cfg.base_url != DEFAULT_BASE_URL else DEFAULT_OLLAMA_URL
-    if "11434" not in base and "11435" not in base and "127.0.0.1" not in base:
+    base = _normalize_ollama_base(base)
+    if ("11434" not in base and "11435" not in base
+            and "127.0.0.1" not in base and "localhost" not in base):
         base = DEFAULT_OLLAMA_URL
 
     model = cfg.model or _pick_ollama_model(base)
@@ -682,28 +737,40 @@ def call_ollama(cfg: Config, user_prompt: str, verbose: bool = False) -> str:
             code="provider_unavailable",
         )
     if verbose:
-        print(f"[info] ollama model={model} base={base}", file=sys.stderr)
+        print(f"[info] ollama model={model} base={base} think={cfg.ollama_think}",
+              file=sys.stderr)
 
-    sub = cfg.with_base_url(base)
+    num_predict = cfg.ollama_num_predict or cfg.max_tokens
     payload = {
         "model": model,
         "messages": [
-            {"role": "system", "content": SYSTEM_TEMPLATE},
+            {"role": "system", "content": OLLAMA_SYSTEM},
             {"role": "user", "content": user_prompt},
         ],
-        "temperature": cfg.temperature,
-        "max_tokens": cfg.max_tokens,
         "stream": False,
+        "think": bool(cfg.ollama_think),
+        "options": {
+            "temperature": cfg.temperature,
+            "num_predict": num_predict,
+        },
     }
-    data = _post_json(sub.endpoint, payload, {"Content-Type": "application/json"},
+    data = _post_json(base + "/api/chat", payload,
+                      {"Content-Type": "application/json"},
                       cfg, verbose=verbose, label="ollama")
 
-    choices = data.get("choices") or []
-    if not choices:
-        raise EnhanceError(f"Ollama 返回空 choices：{json.dumps(data)[:300]}", code="llm_error")
-    content = (choices[0].get("message") or {}).get("content") or ""
-    if not content.strip():
+    msg = data.get("message") or {}
+    content = (msg.get("content") or "").strip()
+    thinking = (msg.get("thinking") or "").strip()
+    if not content:
+        if thinking:
+            raise EnhanceError(
+                "模型把输出预算全用在思考上，正文为空：关掉 thinking 重试，"
+                "或调大 ollama_num_predict",
+                code="llm_error",
+            )
         raise EnhanceError("模型返回空内容", code="llm_error")
+    if verbose and thinking:
+        print(f"[info] 已丢弃思考块 {len(thinking)} 字", file=sys.stderr)
     return content
 
 
@@ -892,6 +959,10 @@ def build_parser() -> argparse.ArgumentParser:
     cfg.add_argument("--model", help="模型名；留空则由后端决定")
     cfg.add_argument("--workbuddy-url", help="WorkBuddy sidecar 地址，留空自动发现端口")
     cfg.add_argument("--timeout", type=float, help="单次请求超时秒数，默认 120")
+    cfg.add_argument("--ollama-think", dest="ollama_think", action="store_true",
+                     default=None, help="让 Ollama 模型保留思考过程（默认关闭，慢 5 倍）")
+    cfg.add_argument("--ollama-num-predict", dest="ollama_num_predict", type=int,
+                     default=None, help="Ollama 输出 token 上限，0/留空表示用 max_tokens")
     cfg.add_argument("--config", help="显式指定 config.json 路径")
 
     misc = p.add_argument_group("其他")
