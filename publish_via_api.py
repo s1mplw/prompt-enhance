@@ -83,16 +83,32 @@ def parse_ls_tree(commit: str) -> list[dict]:
     return entries
 
 
-def commit_meta(commit: str) -> dict:
+def commit_meta(commit: str, override: dict | None = None) -> dict:
     fmt = "%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B"
     parts = git_text("log", "-1", "--format=" + fmt, commit).split("\0")
     while len(parts) < 7:
         parts.append("")
-    return {
+    meta = {
         "message": parts[6].rstrip("\n"),
         "author": {"name": parts[0], "email": parts[1], "date": parts[2]},
         "committer": {"name": parts[3], "email": parts[4], "date": parts[5]},
     }
+    if override:
+        for role in ("author", "committer"):
+            meta[role]["name"] = override["name"]
+            meta[role]["email"] = override["email"]
+    return meta
+
+
+def parse_identity(text: str | None) -> dict | None:
+    """"Name <email>" -> {name, email}；不合法直接报错，别静默忽略。"""
+    if not text:
+        return None
+    m = re.match(r"^\s*(.+?)\s*<([^<>\s]+@[^<>\s]+)>\s*$", text)
+    if not m:
+        raise SystemExit("[x] --author 要写成 \"名字 <邮箱>\"")
+    return {"name": m.group(1), "email": m.group(2)}
+
 
 
 # ---------------------------------------------------------------- 通道
@@ -216,12 +232,13 @@ def resolve_token(explicit: str | None) -> str:
 
 # ---------------------------------------------------------------- 发布
 
-def ensure_repo(ch: Channel, token: str, login: str, name: str, private: bool) -> str:
-    """返回 owner。不存在则创建。"""
+def ensure_repo(ch: Channel, token: str, login: str, name: str,
+                private: bool) -> tuple[str, bool]:
+    """返回 (owner, 是否刚创建)。"""
     status, body = ch.call("GET", f"/repos/{login}/{name}", token)
     if status == 200:
         say(f"[i] 仓库已存在：{body.get('html_url')}")
-        return body.get("owner", {}).get("login") or login
+        return body.get("owner", {}).get("login") or login, False
     if status != 404:
         raise SystemExit(f"[x] 查询仓库失败 {status}：{body}")
 
@@ -245,7 +262,38 @@ def ensure_repo(ch: Channel, token: str, login: str, name: str, private: bool) -
     if status not in (200, 201) or not isinstance(body, dict):
         raise SystemExit(f"[x] 建仓失败 {status}：{body}")
     say(f"[✓] 已建仓：{body.get('html_url')}")
-    return body.get("owner", {}).get("login") or login
+    return body.get("owner", {}).get("login") or login, True
+
+
+def ensure_blob_ready(ch: Channel, token: str, owner: str, name: str) -> None:
+    """空仓库（新建的，或上次建到一半）不能建 blob，先探测一次并按需唤醒。"""
+    probe = base64.b64encode(b"probe").decode()
+    status, body = ch.call("POST", f"/repos/{owner}/{name}/git/blobs", token,
+                           {"content": probe, "encoding": "base64"})
+    if status in (200, 201):
+        return
+    if status == 409:
+        seed_empty_repo(ch, token, owner, name)
+        return
+    raise SystemExit(f"[x] 仓库不可写 {status}：{body}")
+
+
+def seed_empty_repo(ch: Channel, token: str, owner: str, name: str) -> None:
+    """GitHub 的空仓库不允许创建 blob（409 Git Repository is empty）。
+
+    先用 Contents API 放一个 README.md 把对象库唤醒。这个提交之后会变成
+    孤儿（我们的第一个提交是根提交），仓库页面上看不到。
+    """
+    readme = HERE / "README.md"
+    data = readme.read_bytes() if readme.exists() else b"# " + name.encode() + b"\n"
+    status, body = ch.call("PUT", f"/repos/{owner}/{name}/contents/README.md", token, {
+        "message": "seed",
+        "content": base64.b64encode(data).decode(),
+    })
+    if status not in (200, 201):
+        raise SystemExit(f"[x] 初始化空仓库失败 {status}：{body}")
+    say("[i] 空仓库已用 README 唤醒（该提交会成为孤儿，不出现在历史里）")
+
 
 
 def upload_blobs(ch: Channel, token: str, owner: str, name: str,
@@ -263,7 +311,7 @@ def upload_blobs(ch: Channel, token: str, owner: str, name: str,
 
 
 def publish(ch: Channel, token: str, owner: str, name: str,
-            squash: bool) -> tuple[str, int]:
+            squash: bool, identity: dict | None = None) -> tuple[str, int]:
     commits = git_text("rev-list", "--reverse", "HEAD").split()
     if squash:
         commits = commits[-1:]
@@ -284,7 +332,7 @@ def publish(ch: Channel, token: str, owner: str, name: str,
             raise SystemExit(f"[x] 建 tree 失败 {status}：{body}")
         tree_sha = body["sha"]
 
-        meta = commit_meta(sha)
+        meta = commit_meta(sha, identity)
         payload = {
             "message": meta["message"] or f"import {sha[:7]}",
             "tree": tree_sha,
@@ -333,6 +381,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--squash", action="store_true", help="只推 HEAD，合并成一个根提交")
     ap.add_argument("--check", action="store_true", help="只验通道与鉴权")
     ap.add_argument("--branch", default="main")
+    ap.add_argument("--author", help="改写提交身份，格式 \"名字 <邮箱>\"；"
+                                    "用 ID+login@users.noreply.github.com 能关联到账号")
+    ap.add_argument("--topics", default="", help="逗号分隔的仓库 topics")
     args = ap.parse_args(argv)
 
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", args.name or HERE.name).strip("-._") or "repo"
@@ -353,9 +404,17 @@ def main(argv: list[str] | None = None) -> int:
             f"{'（已存在）' if status == 200 else '（未创建）'}")
         return 0
 
-    owner = ensure_repo(ch, token, login, name, args.private)
-    head, nblob = publish(ch, token, owner, name, args.squash)
+    owner, created = ensure_repo(ch, token, login, name, args.private)
+    ensure_blob_ready(ch, token, owner, name)
+    identity = parse_identity(args.author)
+    head, nblob = publish(ch, token, owner, name, args.squash, identity)
     point_branch(ch, token, owner, name, head, args.branch)
+
+    topics = [t.strip() for t in args.topics.split(",") if t.strip()]
+    if topics:
+        status, body = ch.call("PUT", f"/repos/{owner}/{name}/topics", token,
+                               {"names": topics})
+        say(f"[{'✓' if status in (200, 201) else '!'}] topics {status}：{topics}")
 
     say("")
     say(f"[✓] 完成：https://github.com/{owner}/{name}  （{nblob} 个 blob）")
