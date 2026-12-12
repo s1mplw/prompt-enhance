@@ -1,0 +1,12 @@
+# 默认按文本处理并统一成 LF
+* text=auto
+
+# 这两个是「字节即语义」的文件，绝不能让 git 改行尾或编码
+# .cmd 必须是 GBK + CRLF，改了 cmd 会解析失败
+*.cmd -text
+*.ps1 -text
+
+# 二进制
+*.ico binary
+*.png binary
+*.exe binary

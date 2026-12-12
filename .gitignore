@@ -1,0 +1,25 @@
+# 构建产物
+build/
+build2/
+dist/
+dist2/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.env
+
+# 运行时状态
+selfcheck.ok
+selfcheck.fail
+ui_state.json
+startup.log
+
+# 含密钥的配置（用 config.example.json 模板代替）
+config.json
+
+# 临时脚本
+_*.py
+_deploy.ps1
