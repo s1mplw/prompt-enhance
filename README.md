@@ -243,6 +243,7 @@ rm -rf "%APPDATA%\prompt-enhance"
 | `enhance.cmd` | 命令行双击入口（GBK + CRLF） |
 | `gen_launchers.py` | `.cmd` 的唯一可信生成器（改入口改这里，别直接编辑 .cmd） |
 | `gen_desktop.py` | 可选：生成 `.cmd` 版桌面入口（不想要 GUI 时用） |
+| `push_github.py` | 一键发布到 GitHub：建仓 + 推 `main` + 打印地址 |
 | `dist/增强提示词/` | 打包产物目录 |
 | `config.json` | 当前配置，默认 auto + 空 key |
 | `config.example.json` | 配置模板 |
@@ -274,5 +275,27 @@ build_ui: 316ms
 first_idle: 345ms
 enhance: 1420ms
 ```
+
+---
+
+## 发布到 GitHub
+
+`push_github.py` 把「建仓库 + 推 `main` + 打印地址」压成一条命令，只用标准库。
+
+```bash
+python push_github.py --check                 # 只验连通和鉴权，不动仓库
+python push_github.py                         # 公开仓库，名字取当前目录
+python push_github.py --name my-tool --private
+python push_github.py --proxy http://127.0.0.1:7890    # 直连不通时走代理
+```
+
+令牌来源按优先级自动找：`--token` → `GH_TOKEN`/`GITHUB_TOKEN` → Git Credential Manager 里保存的 `github.com` 凭据（Windows 上装了 Git for Windows 通常已经有）。
+
+两个设计取舍：
+
+- **默认忽略环境变量里的 `HTTP(S)_PROXY`**。桌面端 IDE 常把 `HTTP_PROXY` 指向自己的内部服务代理，走它连 GitHub 会拿到 `000` 或 TLS 报错。要代理就显式写 `--proxy`。
+- **令牌不进 remote url、不落盘**。推送时用 `git -c http.extraheader` 临时带一次，推完 `origin` 是干净的 `https://github.com/<user>/<repo>.git`，同时 `-c credential.helper=` 关掉凭据助手，避免把令牌存进 Windows 凭据管理器。
+
+仓库已存在时只推送不改设置；`--no-push` 只建仓。
 
 想看正常启动的分阶段耗时，设 `PE_STARTUP_LOG=1` 启动，结果写到 `%APPDATA%\prompt-enhance\startup.log`。
